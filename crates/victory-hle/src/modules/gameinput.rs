@@ -419,6 +419,18 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// Whether a bound virtual key `bound_vk` (including generic modifiers
+/// `0x10` Shift, `0x11` Ctrl, `0x12` Alt from `bindings.ini`) matches a
+/// device virtual key `vk` (`0xA0`..=`0xA5` as `keys()` reports them).
+fn modifier_matches(bound_vk: u8, vk: u8) -> bool {
+    match bound_vk {
+        0x10 => matches!(vk, 0x10 | 0xA0 | 0xA1),
+        0x11 => matches!(vk, 0x11 | 0xA2 | 0xA3),
+        0x12 => matches!(vk, 0x12 | 0xA4 | 0xA5),
+        _ => bound_vk == vk,
+    }
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
@@ -446,7 +458,10 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     #[cfg(not(windows))]
     let (bound, bound_axes): (Option<Vec<(u8, u32)>>, Option<[Vec<u8>; 10]>) = (None, None);
     let key_or_mouse_held = |vk: u8| -> bool {
-        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) {
+        if keys
+            .iter()
+            .any(|k| modifier_matches(vk, pad_key(k)) || modifier_matches(vk, k.virtual_key))
+        {
             return true;
         }
         #[cfg(windows)]
@@ -468,7 +483,14 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             on(fallback_control)
         }
     };
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key == vk));
+    let rebound = |vk: u8| {
+        bound
+            .as_ref()
+            .is_some_and(|b| b.iter().any(|&(key, _)| modifier_matches(key, vk)))
+            || bound_axes
+                .as_ref()
+                .is_some_and(|axes| axes.iter().flatten().any(|&key| modifier_matches(key, vk)))
+    };
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
@@ -5423,6 +5445,19 @@ mod tests {
         assert_eq!(pilot_pitch_down.left_y, -1.0);
         assert_eq!(pilot_pitch_down.left_trigger, 1.0);
         assert_eq!(pilot_pitch_down.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn generic_modifier_vk_matches_left_and_right_keys() {
+        assert!(modifier_matches(0x11, 0xA2));
+        assert!(modifier_matches(0x11, 0xA3));
+        assert!(!modifier_matches(0x11, 0xA0));
+        assert!(modifier_matches(0x10, 0xA0));
+        assert!(modifier_matches(0x10, 0xA1));
+        assert!(modifier_matches(0x12, 0xA4));
+        assert!(modifier_matches(0x12, 0xA5));
+        assert!(modifier_matches(b'F', b'F'));
+        assert!(!modifier_matches(b'F', b'G'));
     }
 
     #[test]
