@@ -97,6 +97,14 @@ const COMBOS: &[(&str, u32, bool, bool)] = &[
     ("SwitchShoulder", LEFT, true, false),
     ("FlipVehicle", LEFT_STICK | X, false, false),
 ];
+/// Single-tap shortcuts that hold a gamepad button for [`HOLD_PULSE_MS`].
+const HOLDS: &[(&str, u32)] = &[
+    ("QuickThrow", RIGHT_SHOULDER),
+    ("PartnerMenu", RIGHT),
+    ("VehicleMenu", LEFT),
+    ("QuickNav", DOWN),
+];
+const HOLD_PULSE_MS: u64 = 550;
 
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
@@ -184,8 +192,10 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 struct Bindings {
     buttons: Vec<(u8, u32)>,
     combos: Vec<(u8, u32, bool, bool)>,
+    holds: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
     sensitivity: f32,
+    aim_sensitivity: f32,
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -227,8 +237,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
         combos: Vec::new(),
+        holds: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
+        aim_sensitivity: 0.60,
     };
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -240,6 +252,15 @@ fn parse(file: &str) -> Result<Bindings, String> {
         let out = out.trim();
         if out.eq_ignore_ascii_case("Sensitivity") {
             b.sensitivity = input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("AimSensitivity") {
+            b.aim_sensitivity = input
                 .trim()
                 .parse::<f32>()
                 .ok()
@@ -265,6 +286,11 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .find(|(name, _, _, _)| name.eq_ignore_ascii_case(out))
         {
             b.combos.extend(keys.into_iter().map(|k| (k, bit, lt, rt)));
+        } else if let Some(&(_, bit)) = HOLDS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(out))
+        {
+            b.holds.extend(keys.into_iter().map(|k| (k, bit)));
         } else {
             let index = AXES
                 .iter()
@@ -398,9 +424,84 @@ pub(crate) fn bound_combos() -> Option<Vec<(u8, u32, bool, bool)>> {
     config().map(|b| b.combos.clone())
 }
 
+pub(crate) fn bound_holds() -> Option<Vec<(u8, u32)>> {
+    config().map(|b| b.holds.clone())
+}
+
 pub(crate) fn native_sensitivity_scale() -> Option<f32> {
     let b = config()?;
     Some((b.sensitivity / 0.135).clamp(0.1, 12.0))
+}
+
+pub(crate) fn aim_sensitivity_scale() -> f32 {
+    config().map_or(1.0, |b| b.aim_sensitivity.clamp(0.15, 1.50))
+}
+
+struct HoldPulses {
+    was_down: [bool; 256],
+    until: [(u32, u64); 4],
+}
+
+impl Default for HoldPulses {
+    fn default() -> Self {
+        Self {
+            was_down: [false; 256],
+            until: [
+                (RIGHT_SHOULDER, 0),
+                (RIGHT, 0),
+                (LEFT, 0),
+                (DOWN, 0),
+            ],
+        }
+    }
+}
+
+fn step_hold_pulses(
+    state: &mut HoldPulses,
+    now_ms: u64,
+    holds: &[(u8, u32)],
+    mut is_held: impl FnMut(u8) -> bool,
+) -> u32 {
+    let mut now_down = [false; 256];
+    for &(vk, bit) in holds {
+        let down = is_held(vk);
+        now_down[usize::from(vk)] |= down;
+        if down && !state.was_down[usize::from(vk)] {
+            for (slot_bit, until_ms) in &mut state.until {
+                if *slot_bit == bit {
+                    *until_ms = now_ms.saturating_add(HOLD_PULSE_MS);
+                }
+            }
+        }
+    }
+    for &(vk, _) in holds {
+        state.was_down[usize::from(vk)] = now_down[usize::from(vk)];
+    }
+    state
+        .until
+        .iter()
+        .filter(|(_, until_ms)| now_ms < *until_ms)
+        .fold(0, |acc, &(bit, _)| acc | bit)
+}
+
+pub(crate) fn poll_hold_pulses(is_held: impl FnMut(u8) -> bool) -> u32 {
+    let Some(holds) = bound_holds() else {
+        return 0;
+    };
+    if holds.is_empty() {
+        return 0;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static PULSES: OnceLock<Mutex<HoldPulses>> = OnceLock::new();
+    let now_ms = Instant::now()
+        .duration_since(*START.get_or_init(Instant::now))
+        .as_millis() as u64
+        + 1;
+    let mut guard = PULSES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    step_hold_pulses(&mut guard, now_ms, &holds, is_held)
 }
 
 pub(crate) fn enabled() -> bool {
@@ -535,7 +636,13 @@ pub(super) fn sample() -> Option<PadState> {
             [0, 0]
         };
         m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        // SAFETY: queries async RMB state for ADS sensitivity scaling.
+        let look_sens = if (unsafe { GetAsyncKeyState(2) } < 0) || latched(2) {
+            b.sensitivity * b.aim_sensitivity.clamp(0.15, 1.50)
+        } else {
+            b.sensitivity
+        };
+        m.update_look(delta, now, elapsed, look_sens);
         m.last = Some(now);
     }
     static START: OnceLock<Instant> = OnceLock::new();
@@ -574,6 +681,7 @@ pub(super) fn sample() -> Option<PadState> {
             }
         }
     }
+    buttons |= poll_hold_pulses(held);
     if victory_gpu::lmb_melee_hip() && held(1) && !held(2) {
         buttons |= X;
     }
@@ -698,9 +806,10 @@ DpadDown = wheeldown",
     #[test]
     fn combo_bindings_and_empty_lines_parse() {
         let b = parse(
-            "Focus = CapsLock\nSwitchChar = Alt\nAimZoom = Z\nScopeZoomIn =\n",
+            "AimSensitivity = 0.75\nFocus = CapsLock\nSwitchChar = Alt\nAimZoom = Z\nQuickThrow = G\nScopeZoomIn =\n",
         )
         .unwrap();
+        assert!((b.aim_sensitivity - 0.75).abs() < 1e-6);
         assert_eq!(
             b.combos,
             vec![
@@ -709,5 +818,20 @@ DpadDown = wheeldown",
                 (b'Z', RIGHT_STICK, true, false),
             ]
         );
+        assert_eq!(b.holds, vec![(b'G', RIGHT_SHOULDER)]);
+    }
+
+    #[test]
+    fn hold_pulses_trigger_on_rising_edge_and_expire() {
+        let mut st = HoldPulses::default();
+        let holds = [(b'G', RIGHT_SHOULDER), (b'H', RIGHT)];
+        assert_eq!(step_hold_pulses(&mut st, 100, &holds, |_| false), 0);
+        assert_eq!(step_hold_pulses(&mut st, 110, &holds, |vk| vk == b'G'), RIGHT_SHOULDER);
+        assert_eq!(step_hold_pulses(&mut st, 400, &holds, |_| false), RIGHT_SHOULDER);
+        assert_eq!(step_hold_pulses(&mut st, 659, &holds, |_| false), RIGHT_SHOULDER);
+        assert_eq!(step_hold_pulses(&mut st, 660, &holds, |_| false), 0);
+        // Holding continuously does not re-trigger once expired until released and pressed again.
+        assert_eq!(step_hold_pulses(&mut st, 670, &holds, |vk| vk == b'H'), RIGHT);
+        assert_eq!(step_hold_pulses(&mut st, 1220, &holds, |vk| vk == b'H'), 0);
     }
 }

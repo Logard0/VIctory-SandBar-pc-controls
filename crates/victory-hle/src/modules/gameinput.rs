@@ -431,6 +431,41 @@ fn modifier_matches(bound_vk: u8, vk: u8) -> bool {
     }
 }
 
+fn step_steer_ramp(cur: f32, target: f32, dt_s: f32) -> f32 {
+    let dt = dt_s.clamp(0.0, 0.25);
+    let rate = if target == 0.0 || (cur != 0.0 && target.signum() != cur.signum()) {
+        1.0 / 0.07
+    } else {
+        1.0 / 0.14
+    };
+    let max_delta = rate * dt;
+    let delta = (target - cur).clamp(-max_delta, max_delta);
+    (cur + delta).clamp(-1.0, 1.0)
+}
+
+fn step_wheel_toggle(
+    toggled: &mut bool,
+    prev_lb: &mut bool,
+    prev_lmb: &mut bool,
+    lb_now: bool,
+    lmb_now: bool,
+    esc_now: bool,
+    wheel_active: bool,
+) -> bool {
+    if esc_now {
+        *toggled = false;
+    }
+    if lb_now && !*prev_lb {
+        *toggled = !*toggled;
+    }
+    if *toggled && wheel_active && !lmb_now && *prev_lmb {
+        *toggled = false;
+    }
+    *prev_lb = lb_now;
+    *prev_lmb = lmb_now;
+    *toggled
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
@@ -450,17 +485,23 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // drives only what it binds there, not also the table's button (F was the left
     // stick's click in the table and the Y button, get in a vehicle, in the file).
     #[cfg(windows)]
-    let (bound, bound_axes, bound_combos) = if cfg!(test) {
-        (None, None, None)
+    let (bound, bound_axes, bound_combos, bound_holds) = if cfg!(test) {
+        (None, None, None, None)
     } else {
-        (mnk::bound_buttons(), mnk::bound_axes(), mnk::bound_combos())
+        (
+            mnk::bound_buttons(),
+            mnk::bound_axes(),
+            mnk::bound_combos(),
+            mnk::bound_holds(),
+        )
     };
     #[cfg(not(windows))]
-    let (bound, bound_axes, bound_combos): (
+    let (bound, bound_axes, bound_combos, bound_holds): (
         Option<Vec<(u8, u32)>>,
         Option<[Vec<u8>; 10]>,
         Option<Vec<(u8, u32, bool, bool)>>,
-    ) = (None, None, None);
+        Option<Vec<(u8, u32)>>,
+    ) = (None, None, None, None);
     let key_or_mouse_held = |vk: u8| -> bool {
         if keys
             .iter()
@@ -497,6 +538,9 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             || bound_combos
                 .as_ref()
                 .is_some_and(|c| c.iter().any(|&(key, _, _, _)| modifier_matches(key, vk)))
+            || bound_holds
+                .as_ref()
+                .is_some_and(|h| h.iter().any(|&(key, _)| modifier_matches(key, vk)))
     };
     let buttons = FALLBACK_BUTTONS
         .iter()
@@ -511,7 +555,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     });
     let mut combo_lt = 0.0_f32;
     let mut combo_rt = 0.0_f32;
-    let buttons = bound_combos.iter().flatten().fold(buttons, |all, &(vk, bit, lt, rt)| {
+    let mut buttons = bound_combos.iter().flatten().fold(buttons, |all, &(vk, bit, lt, rt)| {
         if key_or_mouse_held(vk) {
             if lt {
                 combo_lt = 1.0;
@@ -524,6 +568,31 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             all
         }
     });
+    #[cfg(windows)]
+    if !cfg!(test) {
+        buttons |= mnk::poll_hold_pulses(key_or_mouse_held);
+        if driving && key_or_mouse_held(b'E') {
+            buttons |= LEFT_STICK;
+        }
+        static WHEEL_TOGGLE_STATE: Mutex<(bool, bool, bool)> = Mutex::new((false, false, false));
+        let mut wt = lock(&WHEEL_TOGGLE_STATE);
+        if !driving
+            && victory_gpu::wheel_toggle()
+            && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+        {
+            let lb_now = (buttons & LEFT_SHOULDER) != 0;
+            let lmb_now = key_or_mouse_held(1);
+            let esc_now = key_or_mouse_held(0x1B);
+            let wheel_active = crate::mousehook::is_radial_wheel_active();
+            let (ref mut toggled, ref mut prev_lb, ref mut prev_lmb) = *wt;
+            if step_wheel_toggle(toggled, prev_lb, prev_lmb, lb_now, lmb_now, esc_now, wheel_active)
+            {
+                buttons |= LEFT_SHOULDER;
+            }
+        } else {
+            *wt = (false, false, false);
+        }
+    }
     let lt = axis(0, PadControl::LeftTrigger).max(combo_lt);
     let rt = axis(1, PadControl::RightTrigger).max(combo_rt);
     let move_left = axis(2, PadControl::LeftStickLeft);
@@ -534,6 +603,18 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let look_right = axis(7, PadControl::RightStickRight);
     let look_down = axis(8, PadControl::RightStickDown);
     let look_up = axis(9, PadControl::RightStickUp);
+    let raw_left_x = move_right - move_left;
+    let left_x = if !cfg!(test) && driving && victory_gpu::steer_ramp() {
+        static STEER_RAMP_STATE: Mutex<(f32, Option<Instant>)> = Mutex::new((0.0, None));
+        let mut st = lock(&STEER_RAMP_STATE);
+        let now = Instant::now();
+        let dt_s = st.1.map_or(0.008, |last| now.duration_since(last).as_secs_f32());
+        let next = step_steer_ramp(st.0, raw_left_x, dt_s);
+        *st = (next, Some(now));
+        next
+    } else {
+        raw_left_x
+    };
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             lt.max(move_down),
@@ -547,7 +628,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: move_right - move_left,
+        left_x,
         left_y,
         right_x: look_right - look_left,
         right_y: look_up - look_down,
@@ -2680,7 +2761,15 @@ pub fn mouse_sensitivity() -> f32 {
     let scale = if cfg!(test) {
         1.0
     } else {
-        mnk::native_sensitivity_scale().unwrap_or(1.0)
+        let mut s = mnk::native_sensitivity_scale().unwrap_or(1.0);
+        if mouse_captured() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            // SAFETY: queries async RMB state for ADS sensitivity scaling.
+            if unsafe { GetAsyncKeyState(2) } < 0 {
+                s *= mnk::aim_sensitivity_scale();
+            }
+        }
+        s
     };
     #[cfg(not(windows))]
     let scale = 1.0;
@@ -5526,6 +5615,34 @@ mod tests {
             overlay_mouse_mapping_with_melee(VehicleSeat::None, false, true, false, false, false),
             (0, 0.0, 1.0)
         );
+    }
+
+    #[test]
+    fn steer_ramp_eases_in_and_snaps_back() {
+        let s1 = step_steer_ramp(0.0, 1.0, 0.07);
+        assert!((s1 - 0.5).abs() < 1e-4, "got {s1}");
+        let s2 = step_steer_ramp(s1, 1.0, 0.07);
+        assert!((s2 - 1.0).abs() < 1e-4, "got {s2}");
+        // Returning to center is 2x faster (0.07 s full sweep).
+        let center = step_steer_ramp(1.0, 0.0, 0.035);
+        assert!((center - 0.5).abs() < 1e-4, "got {center}");
+        let done = step_steer_ramp(center, 0.0, 0.035);
+        assert_eq!(done, 0.0);
+    }
+
+    #[test]
+    fn wheel_toggle_opens_closes_on_tab_lmb_or_esc() {
+        let (mut toggled, mut prev_lb, mut prev_lmb) = (false, false, false);
+        assert!(!step_wheel_toggle(&mut toggled, &mut prev_lb, &mut prev_lmb, false, false, false, false));
+        // Rising edge on Tab opens and stays open after release.
+        assert!(step_wheel_toggle(&mut toggled, &mut prev_lb, &mut prev_lmb, true, false, false, false));
+        assert!(step_wheel_toggle(&mut toggled, &mut prev_lb, &mut prev_lmb, false, false, false, true));
+        // Clicking and releasing LMB while wheel is active closes it.
+        assert!(step_wheel_toggle(&mut toggled, &mut prev_lb, &mut prev_lmb, false, true, false, true));
+        assert!(!step_wheel_toggle(&mut toggled, &mut prev_lb, &mut prev_lmb, false, false, false, true));
+        // Re-open with Tab, then close with Esc.
+        assert!(step_wheel_toggle(&mut toggled, &mut prev_lb, &mut prev_lmb, true, false, false, false));
+        assert!(!step_wheel_toggle(&mut toggled, &mut prev_lb, &mut prev_lmb, false, false, true, true));
     }
 
     #[test]

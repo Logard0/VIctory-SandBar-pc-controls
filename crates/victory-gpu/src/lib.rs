@@ -116,25 +116,61 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// `VICTORY_LMB_MELEE` live flag (0 = uninitialized, 1 = off, 2 = on).
-static LMB_MELEE_HIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Whether on-foot hip-fire LMB also asserts `X` (melee) alongside `RT`.
-pub fn lmb_melee_hip() -> bool {
-    match LMB_MELEE_HIP.load(std::sync::atomic::Ordering::Relaxed) {
+fn read_live_flag(flag: &std::sync::atomic::AtomicU8, env: &str, default_on: bool) -> bool {
+    match flag.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_LMB_MELEE").is_none_or(|v| v != "0");
-            LMB_MELEE_HIP.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            let on = if default_on {
+                std::env::var_os(env).is_none_or(|v| v != "0")
+            } else {
+                std::env::var_os(env).is_some_and(|v| v == "1")
+            };
+            flag.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
             on
         }
     }
 }
 
+fn write_live_flag(flag: &std::sync::atomic::AtomicU8, on: bool) {
+    flag.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `VICTORY_LMB_MELEE` live flag (0 = uninitialized, 1 = off, 2 = on).
+static LMB_MELEE_HIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `VICTORY_STEER_RAMP` live flag (0 = uninitialized, 1 = off, 2 = on).
+static STEER_RAMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `VICTORY_WHEEL_TOGGLE` live flag (0 = uninitialized, 1 = off, 2 = on).
+static WHEEL_TOGGLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether on-foot hip-fire LMB also asserts `X` (melee) alongside `RT`.
+pub fn lmb_melee_hip() -> bool {
+    read_live_flag(&LMB_MELEE_HIP, "VICTORY_LMB_MELEE", true)
+}
+
 /// Updates [`lmb_melee_hip`] live from the F1 settings menu.
 pub fn set_lmb_melee_hip(on: bool) {
-    LMB_MELEE_HIP.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    write_live_flag(&LMB_MELEE_HIP, on);
+}
+
+/// Whether `A`/`D` steering ramps smoothly while driving (`VICTORY_STEER_RAMP`).
+pub fn steer_ramp() -> bool {
+    read_live_flag(&STEER_RAMP, "VICTORY_STEER_RAMP", true)
+}
+
+/// Updates [`steer_ramp`] live from the F1 settings menu.
+pub fn set_steer_ramp(on: bool) {
+    write_live_flag(&STEER_RAMP, on);
+}
+
+/// Whether `LB` (`Tab`) toggles the weapon wheel instead of requiring hold (`VICTORY_WHEEL_TOGGLE`).
+pub fn wheel_toggle() -> bool {
+    read_live_flag(&WHEEL_TOGGLE, "VICTORY_WHEEL_TOGGLE", false)
+}
+
+/// Updates [`wheel_toggle`] live from the F1 settings menu.
+pub fn set_wheel_toggle(on: bool) {
+    write_live_flag(&WHEEL_TOGGLE, on);
 }
 /// Accumulated `WM_MOUSEWHEEL` delta (`WHEEL_DELTA = 120` per notch) while [`SETTINGS_MENU_OPEN`]
 /// is true (pushed by the window procedure, drained by `host/menu.rs`).

@@ -176,7 +176,8 @@ fn page_of(var: &str) -> &'static str {
         "VICTORY_ADVISOR" | "VICTORY_FPS_LINE" | "VICTORY_FULLSCREEN" => "display",
         v if v == "VICTORY_PANEL" || v.starts_with("VICTORY_PANEL_") => "stats",
         "VICTORY_CONTROLS" | "VICTORY_MOUSE_CAPTURE" | "VICTORY_MNK" | BINDS | "VICTORY_LMB_MELEE"
-        | "VICTORY_VEHICLE_AUTO_CENTER" | "VICTORY_IME_ENGLISH" => "controls",
+        | "VICTORY_STEER_RAMP" | "VICTORY_WHEEL_TOGGLE" | "VICTORY_VEHICLE_AUTO_CENTER"
+        | "VICTORY_IME_ENGLISH" => "controls",
         _ => "advanced",
     }
 }
@@ -299,7 +300,7 @@ const ITEMS: &[Item] = &[
     // after that makes it CUSTOM.
     Item { var: PRESET, label: "PRESETS", values: &[("custom", "CUSTOM"), ("ultra", "ULTRA PERFORMANCE"), ("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"), ("veryhigh", "VERY HIGH"), ("max", "MAX (HIGHEST QUALITY)")], live: false },
     // Which rows are shown under it (`page_of`).
-    Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("controls", "CONTROLS"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
+    Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("controls", "CONTROLS"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
     // The size the game draws at: the Series X sizes, or in their place the Series S ones.
     Item { var: X_RES, label: "RESOLUTION", values: &[("1440", "2560X1440"), ("1080to1440", "1920X1080 TO 2560X1440"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (ARMS FLICKER)")], live: false },
@@ -337,7 +338,9 @@ const ITEMS: &[Item] = &[
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
-    Item { var: "VICTORY_LMB_MELEE", label: "LMB MELEE (HIP)", values: ON_UNSET, live: true },
+    Item { var: "VICTORY_LMB_MELEE", label: "LMB MELEE (HIP)", values: &[("", "ON"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_STEER_RAMP", label: "SMOOTH STEERING (CAR)", values: &[("", "ON"), ("0", "OFF")], live: true },
+    Item { var: "VICTORY_WHEEL_TOGGLE", label: "WHEEL TOGGLE (TAB)", values: UNSET_ON, live: true },
     Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
@@ -526,6 +529,16 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ON: ON FOOT WITHOUT RMB, LMB PRESSES RT + X (PUNCH).",
             "HOLDING RMB (AIM) OR DRIVING KEEPS NORMAL LMB.",
             "OFF: LMB SENDS RT ONLY.",
+        ],
+        "VICTORY_STEER_RAMP" => [
+            "ON: A/D STEERING RAMPS SMOOTHLY WHILE DRIVING.",
+            "ON FOOT AND IN AIRCRAFT STAY INSTANT.",
+            "OFF: A/D JUMPS TO FULL STEERING AT ONCE.",
+        ],
+        "VICTORY_WHEEL_TOGGLE" => [
+            "ON: PRESS TAB ONCE TO OPEN WEAPON WHEEL; TAB OR LMB",
+            "CLOSES IT. OFF: HOLD TAB WHILE THE WHEEL IS OPEN.",
+            "",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
             "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
@@ -725,13 +738,14 @@ const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
 const BINDS_TITLE: &str = "KEY BINDINGS";
 const BINDS_HINT: &str = "ESC GOES BACK";
 const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
+const BINDS_RESET: &str = "RESET TO DEFAULTS";
 const BINDS_BACK: &str = "BACK TO THE SETTINGS";
 const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
 /// A wait for a key ended because another program came in front ([`binds::Heard::Lost`]).
 const BINDS_LOST: &str = "NOT CHANGED: THE GAME WINDOW WAS NOT IN FRONT";
 const ABOUT_BINDS: [&str; 3] = [
-    "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
-    "ESC CANCELS. DEL CLEARS. LEFT/RIGHT: SENSITIVITY.",
+    "ENTER: SET KEY. RIGHT: ADD 2ND KEY. DEL: CLEAR.",
+    "ESC: CANCEL. LEFT/RIGHT ON SENSITIVITY ADJUSTS IT.",
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
 
@@ -1575,7 +1589,7 @@ impl Menu {
 
     /// Visible key-binding rows in the current scroll window.
     fn bind_visible_rows(b: &binds::Binds) -> Vec<usize> {
-        let total = binds::ROWS.len() + 1;
+        let total = binds::ROWS.len() + 2;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         (first..(first + ROWS).min(total)).collect()
     }
@@ -1707,6 +1721,7 @@ impl Menu {
                     let value = b.value(name);
                     Row::Bind { label, value: if value.is_empty() { "NONE".to_owned() } else { value } }
                 }
+                None if row == binds::ROWS.len() => Row::Line { text: BINDS_RESET.to_owned(), colour: theme::AMBER, strong: false },
                 None => Row::Line { text: BINDS_BACK.to_owned(), colour: theme::PINK, strong: true },
             })
             .collect();
@@ -1735,7 +1750,12 @@ impl Menu {
             }
         } else {
             let key = binds::name(vk);
-            if b.set(name, &key) {
+            if b.append {
+                match b.add(name, &key) {
+                    Some(v) => format!("{label}: {v}"),
+                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                }
+            } else if b.set(name, &key) {
                 format!("{label}: {}", key.to_ascii_uppercase())
             } else {
                 "COULD NOT SAVE BINDINGS.INI".to_owned()
@@ -1882,6 +1902,8 @@ impl Menu {
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_LMB_MELEE" => crate::set_lmb_melee_hip(value != "0"),
+            "VICTORY_STEER_RAMP" => crate::set_steer_ramp(value != "0"),
+            "VICTORY_WHEEL_TOGGLE" => crate::set_wheel_toggle(value == "1"),
             _ => {}
         }
     }
@@ -2319,9 +2341,15 @@ impl Menu {
             self.activate_pick(confirmed);
         } else if let Some(b) = self.binds.as_mut() {
             b.at = hit.row;
-            if hit.row == binds::ROWS.len() {
+            if hit.row == binds::ROWS.len() + 1 {
                 self.binds = None;
                 self.note.clear();
+            } else if hit.row == binds::ROWS.len() {
+                self.note = if b.reset_defaults() {
+                    "BINDINGS RESET TO DEFAULTS".to_owned()
+                } else {
+                    "COULD NOT SAVE BINDINGS.INI".to_owned()
+                };
             } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
                 // Left of the value: down. On it or right of it: up.
                 let step = if hit.x < layout.value_x { -1 } else { 1 };
@@ -2329,8 +2357,14 @@ impl Menu {
                     Some(v) => format!("MOUSE SENSITIVITY: {v}"),
                     None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
                 };
+            } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::AIM_SENSITIVITY) {
+                let step = if hit.x < layout.value_x { -1 } else { 1 };
+                self.note = match b.aim_sensitivity(step) {
+                    Some(v) => format!("AIM SENSITIVITY: {v}"),
+                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                };
             } else if let Some((_, label)) = binds::ROWS.get(hit.row) {
-                b.listen();
+                b.listen(false);
                 self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
             }
         } else if hit.row < ITEMS.len() {
@@ -2382,7 +2416,7 @@ impl Menu {
                 let n = self.imports.len() + 1;
                 self.import_at = (self.import_at as isize + dir).rem_euclid(n as isize) as usize;
             } else if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
+                let n = binds::ROWS.len() + 2;
                 b.at = (b.at as isize + dir).rem_euclid(n as isize) as usize;
             } else {
                 self.at = self.step(dir);
@@ -2484,22 +2518,45 @@ impl Menu {
                 continue;
             }
             if let Some(b) = self.binds.as_mut() {
-                let n = binds::ROWS.len() + 1;
-                let sensitivity = binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY);
+                let n = binds::ROWS.len() + 2;
+                let row_name = binds::ROWS.get(b.at).map(|(name, _)| *name);
+                let is_sens = row_name == Some(binds::SENSITIVITY);
+                let is_aim_sens = row_name == Some(binds::AIM_SENSITIVITY);
                 if b.waiting.is_none() {
                     match vk {
                         VK_UP => b.at = (b.at + n - 1) % n,
                         VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
-                        VK_LEFT | VK_RIGHT if sensitivity => {
+                        VK_RETURN if b.at == binds::ROWS.len() + 1 => {
+                            self.binds = None;
+                            self.note.clear();
+                        }
+                        VK_RETURN if b.at == binds::ROWS.len() => {
+                            self.note = if b.reset_defaults() {
+                                "BINDINGS RESET TO DEFAULTS".to_owned()
+                            } else {
+                                "COULD NOT SAVE BINDINGS.INI".to_owned()
+                            };
+                        }
+                        VK_LEFT | VK_RIGHT if is_sens => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
                                 Some(v) => format!("MOUSE SENSITIVITY: {v}"),
                                 None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
                             };
                         }
-                        VK_RETURN if !sensitivity => {
+                        VK_LEFT | VK_RIGHT if is_aim_sens => {
+                            self.note = match b.aim_sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
+                                Some(v) => format!("AIM SENSITIVITY: {v}"),
+                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                            };
+                        }
+                        VK_RIGHT if b.at < binds::ROWS.len() => {
                             let label = binds::ROWS[b.at].1;
-                            b.listen();
+                            b.listen(true);
+                            self.note = format!("ADD 2ND KEY: {label}").chars().take(COLUMNS as usize).collect();
+                        }
+                        VK_RETURN if !is_sens && !is_aim_sens => {
+                            let label = binds::ROWS[b.at].1;
+                            b.listen(false);
                             self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
                         }
                         _ => {}
@@ -2635,8 +2692,10 @@ mod binds {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
+    pub(super) const AIM_SENSITIVITY: &str = "AimSensitivity";
+    const SHIPPED_BINDINGS: &str = include_str!("../../../../bindings.ini");
     /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 32] = [
+    pub(super) const ROWS: [(&str, &str); 37] = [
         ("MoveUp", "MOVE FORWARD"),
         ("MoveDown", "MOVE BACK"),
         ("MoveLeft", "MOVE LEFT"),
@@ -2668,13 +2727,19 @@ mod binds {
         ("ScopeZoomOut", "SCOPE ZOOM OUT (LT + DOWN)"),
         ("SwitchShoulder", "SWITCH SHOULDER (LT + LEFT)"),
         ("FlipVehicle", "FLIP VEHICLE (LS + X)"),
+        ("QuickThrow", "QUICK THROW (HOLD RB)"),
+        ("PartnerMenu", "PARTNER MENU (HOLD DPAD R)"),
+        ("VehicleMenu", "VEHICLE MENU (HOLD DPAD L)"),
+        ("QuickNav", "QUICK NAV (HOLD DPAD D)"),
         (SENSITIVITY, "MOUSE SENSITIVITY"),
+        (AIM_SENSITIVITY, "AIM SENSITIVITY (RMB)"),
     ];
 
     pub(super) struct Binds {
         file: PathBuf,
         text: String,
         pub(super) at: usize,
+        pub(super) append: bool,
         /// Waiting for a key: what was held when the wait began (it must be let go first).
         pub(super) waiting: Option<[bool; 256]>,
     }
@@ -2691,12 +2756,12 @@ mod binds {
         /// The bindings in `file`, if it reads.
         pub(super) fn read(file: PathBuf) -> Option<Binds> {
             let text = std::fs::read_to_string(&file).ok()?;
-            Some(Binds { file, text, at: 0, waiting: None })
+            Some(Binds { file, text, at: 0, append: false, waiting: None })
         }
 
         #[cfg(test)]
         pub(super) fn of(text: &str) -> Binds {
-            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
+            Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, append: false, waiting: None }
         }
 
         /// What the file sets `name` to, upper case ("" if nothing).
@@ -2719,14 +2784,47 @@ mod binds {
             written
         }
 
-        /// The sensitivity a step up or down (0.015 each), written; the new value.
-        pub(super) fn sensitivity(&mut self, step: isize) -> Option<String> {
-            let now = self.value(SENSITIVITY).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.135);
-            let next = format!("{:.3}", (now + 0.015 * step as f32).clamp(0.015, 1.5));
-            self.set(SENSITIVITY, &next).then_some(next)
+        /// Appends `key` as a comma-separated 2nd binding unless already present.
+        pub(super) fn add(&mut self, name: &str, key: &str) -> Option<String> {
+            let cur = self.text.lines().find_map(|l| setting(l, name)).map(str::trim).unwrap_or("");
+            let next = if cur.is_empty() {
+                key.to_owned()
+            } else if cur.split(',').any(|p| p.trim().eq_ignore_ascii_case(key)) {
+                cur.to_owned()
+            } else {
+                format!("{cur}, {key}")
+            };
+            self.set(name, &next).then(|| next.to_ascii_uppercase())
         }
 
-        pub(super) fn listen(&mut self) {
+        fn step_float(&mut self, name: &str, default: f32, delta: f32, min: f32, max: f32, decimals: usize) -> Option<String> {
+            let now = self.value(name).parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default);
+            let next = format!("{:.decimals$}", (now + delta).clamp(min, max));
+            self.set(name, &next).then_some(next)
+        }
+
+        /// The sensitivity a step up or down (0.015 each), written; the new value.
+        pub(super) fn sensitivity(&mut self, step: isize) -> Option<String> {
+            self.step_float(SENSITIVITY, 0.135, 0.015 * step as f32, 0.015, 1.5, 3)
+        }
+
+        /// The aim sensitivity multiplier a step up or down (0.05 each), written; the new value.
+        pub(super) fn aim_sensitivity(&mut self, step: isize) -> Option<String> {
+            self.step_float(AIM_SENSITIVITY, 0.60, 0.05 * step as f32, 0.15, 1.50, 2)
+        }
+
+        /// Restores the shipped `bindings.ini` defaults and notifies the input module.
+        pub(super) fn reset_defaults(&mut self) -> bool {
+            let written = std::fs::write(&self.file, SHIPPED_BINDINGS).is_ok();
+            if written {
+                SHIPPED_BINDINGS.clone_into(&mut self.text);
+                crate::MNK_BINDINGS_CHANGED.fetch_add(1, Relaxed);
+            }
+            written
+        }
+
+        pub(super) fn listen(&mut self, append: bool) {
+            self.append = append;
             self.waiting = Some(held());
         }
 
@@ -3292,10 +3390,11 @@ mod tests {
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b), backbuffer: (0, 0), last_cursor: None };
         menu.started = menu.values.clone();
-        let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
+        let mut fixed = [BINDS_TITLE, BINDS_HINT, BINDS_HELP, BINDS_RESET, BINDS_BACK, BINDS_OFF, BINDS_LOST, "COULD NOT SAVE BINDINGS.INI", "BINDINGS RESET TO DEFAULTS", "MOUSE SENSITIVITY: 0.150", "AIM SENSITIVITY: 0.65"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
+        fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("ADD 2ND KEY: {l}")));
         let mut measure = Measure::new();
-        for at in 0..=binds::ROWS.len() {
+        for at in 0..=binds::ROWS.len() + 1 {
             menu.binds.as_mut().expect("shown").at = at;
             let lines = menu.lines();
             assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
