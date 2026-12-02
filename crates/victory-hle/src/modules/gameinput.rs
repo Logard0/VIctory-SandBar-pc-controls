@@ -485,92 +485,81 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // drives only what it binds there, not also the table's button (F was the left
     // stick's click in the table and the Y button, get in a vehicle, in the file).
     #[cfg(windows)]
-    let (bound, bound_axes, bound_combos, bound_holds) = if cfg!(test) {
-        (None, None, None, None)
+    let bindings = if cfg!(test) { None } else { mnk::snapshot() };
+    #[cfg(windows)]
+    let mouse_mask: u8 = if !cfg!(test) && bindings.is_some() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let mut mask = 0u8;
+        for vk in [1u8, 2, 4, 5, 6] {
+            // SAFETY: queries async mouse-button state for a bound mouse VK.
+            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                mask |= 1 << vk;
+            }
+        }
+        mask
     } else {
-        (
-            mnk::bound_buttons(),
-            mnk::bound_axes(),
-            mnk::bound_combos(),
-            mnk::bound_holds(),
-        )
+        0
     };
     #[cfg(not(windows))]
-    let (bound, bound_axes, bound_combos, bound_holds): (
-        Option<Vec<(u8, u32)>>,
-        Option<[Vec<u8>; 10]>,
-        Option<Vec<(u8, u32, bool, bool)>>,
-        Option<Vec<(u8, u32)>>,
-    ) = (None, None, None, None);
+    let mouse_mask: u8 = 0;
     let key_or_mouse_held = |vk: u8| -> bool {
-        if keys
-            .iter()
-            .any(|k| modifier_matches(vk, pad_key(k)) || modifier_matches(vk, k.virtual_key))
-        {
+        if matches!(vk, 1..=6) && (mouse_mask & (1 << vk)) != 0 {
             return true;
         }
-        #[cfg(windows)]
-        if !cfg!(test) && matches!(vk, 1..=6) {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-            // SAFETY: queries async mouse-button state for a bound mouse VK.
-            return unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
-        }
-        false
+        keys.iter()
+            .any(|k| modifier_matches(vk, pad_key(k)) || modifier_matches(vk, k.virtual_key))
     };
     let axis = |idx: usize, fallback_control: PadControl| -> f32 {
-        if let Some(axes) = &bound_axes {
-            if axes[idx].iter().copied().any(key_or_mouse_held) {
+        #[cfg(windows)]
+        if let Some(b) = &bindings {
+            return if b.axes[idx].iter().copied().any(key_or_mouse_held) {
                 1.0
             } else {
                 0.0
-            }
-        } else {
-            on(fallback_control)
+            };
         }
+        on(fallback_control)
     };
-    let rebound = |vk: u8| {
-        bound
-            .as_ref()
-            .is_some_and(|b| b.iter().any(|&(key, _)| modifier_matches(key, vk)))
-            || bound_axes
-                .as_ref()
-                .is_some_and(|axes| axes.iter().flatten().any(|&key| modifier_matches(key, vk)))
-            || bound_combos
-                .as_ref()
-                .is_some_and(|c| c.iter().any(|&(key, _, _, _)| modifier_matches(key, vk)))
-            || bound_holds
-                .as_ref()
-                .is_some_and(|h| h.iter().any(|&(key, _)| modifier_matches(key, vk)))
+    let rebound = |vk: u8| -> bool {
+        #[cfg(windows)]
+        if let Some(b) = &bindings {
+            return b.is_rebound(vk);
+        }
+        let _ = vk;
+        false
     };
-    let buttons = FALLBACK_BUTTONS
+    let mut buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
+            !(driving && matches!(vk, 0xA0..=0xA3)) && on_key(vk) != 0.0 && !rebound(vk)
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
-        // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
-        // by their virtual key.
-        if key_or_mouse_held(vk) { all | bit } else { all }
-    });
     let mut combo_lt = 0.0_f32;
     let mut combo_rt = 0.0_f32;
-    let mut buttons = bound_combos.iter().flatten().fold(buttons, |all, &(vk, bit, lt, rt)| {
-        if key_or_mouse_held(vk) {
-            if lt {
-                combo_lt = 1.0;
+    #[cfg(windows)]
+    if let Some(b) = &bindings {
+        for &(vk, bit) in &b.buttons {
+            // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
+            // by their virtual key.
+            if key_or_mouse_held(vk) {
+                buttons |= bit;
             }
-            if rt {
-                combo_rt = 1.0;
-            }
-            all | bit
-        } else {
-            all
         }
-    });
+        for &(vk, bit, lt, rt) in &b.combos {
+            if key_or_mouse_held(vk) {
+                if lt {
+                    combo_lt = 1.0;
+                }
+                if rt {
+                    combo_rt = 1.0;
+                }
+                buttons |= bit;
+            }
+        }
+        buttons |= mnk::poll_hold_pulses(&b.holds, key_or_mouse_held);
+    }
     #[cfg(windows)]
     if !cfg!(test) {
-        buttons |= mnk::poll_hold_pulses(key_or_mouse_held);
         if driving && key_or_mouse_held(b'E') {
             buttons |= LEFT_STICK;
         }
@@ -604,16 +593,19 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let look_down = axis(8, PadControl::RightStickDown);
     let look_up = axis(9, PadControl::RightStickUp);
     let raw_left_x = move_right - move_left;
-    let left_x = if !cfg!(test) && driving && victory_gpu::steer_ramp() {
+    let left_x = {
         static STEER_RAMP_STATE: Mutex<(f32, Option<Instant>)> = Mutex::new((0.0, None));
         let mut st = lock(&STEER_RAMP_STATE);
-        let now = Instant::now();
-        let dt_s = st.1.map_or(0.008, |last| now.duration_since(last).as_secs_f32());
-        let next = step_steer_ramp(st.0, raw_left_x, dt_s);
-        *st = (next, Some(now));
-        next
-    } else {
-        raw_left_x
+        if !cfg!(test) && driving && victory_gpu::steer_ramp() {
+            let now = Instant::now();
+            let dt_s = st.1.map_or(0.008, |last| now.duration_since(last).as_secs_f32());
+            let next = step_steer_ramp(st.0, raw_left_x, dt_s);
+            *st = (next, Some(now));
+            next
+        } else {
+            *st = (0.0, None);
+            raw_left_x
+        }
     };
     let (left_trigger, right_trigger, left_y) = if driving {
         (
@@ -2760,16 +2752,18 @@ pub fn mouse_sensitivity() -> f32 {
     #[cfg(windows)]
     let scale = if cfg!(test) {
         1.0
-    } else {
-        let mut s = mnk::native_sensitivity_scale().unwrap_or(1.0);
+    } else if let Some(b) = mnk::snapshot() {
+        let mut s = b.native_sensitivity_scale();
         if mouse_captured() {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
             // SAFETY: queries async RMB state for ADS sensitivity scaling.
             if unsafe { GetAsyncKeyState(2) } < 0 {
-                s *= mnk::aim_sensitivity_scale();
+                s *= b.aim_sensitivity_scale();
             }
         }
         s
+    } else {
+        1.0
     };
     #[cfg(not(windows))]
     let scale = 1.0;

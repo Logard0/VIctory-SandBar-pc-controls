@@ -189,13 +189,47 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     }
 }
 
-struct Bindings {
-    buttons: Vec<(u8, u32)>,
-    combos: Vec<(u8, u32, bool, bool)>,
-    holds: Vec<(u8, u32)>,
-    axes: [Vec<u8>; 10],
-    sensitivity: f32,
-    aim_sensitivity: f32,
+pub(crate) struct Bindings {
+    pub(crate) buttons: Vec<(u8, u32)>,
+    pub(crate) combos: Vec<(u8, u32, bool, bool)>,
+    pub(crate) holds: Vec<(u8, u32)>,
+    pub(crate) axes: [Vec<u8>; 10],
+    rebound_mask: [bool; 256],
+    pub(crate) sensitivity: f32,
+    pub(crate) aim_sensitivity: f32,
+}
+
+fn mark_rebound(mask: &mut [bool; 256], vk: u8) {
+    mask[usize::from(vk)] = true;
+    match vk {
+        0x10 => {
+            mask[0xA0] = true;
+            mask[0xA1] = true;
+        }
+        0x11 => {
+            mask[0xA2] = true;
+            mask[0xA3] = true;
+        }
+        0x12 => {
+            mask[0xA4] = true;
+            mask[0xA5] = true;
+        }
+        _ => {}
+    }
+}
+
+impl Bindings {
+    pub(crate) fn is_rebound(&self, vk: u8) -> bool {
+        self.rebound_mask[usize::from(vk)]
+    }
+
+    pub(crate) fn native_sensitivity_scale(&self) -> f32 {
+        (self.sensitivity / 0.135).clamp(0.1, 12.0)
+    }
+
+    pub(crate) fn aim_sensitivity_scale(&self) -> f32 {
+        self.aim_sensitivity.clamp(0.15, 1.50)
+    }
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -239,6 +273,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         combos: Vec::new(),
         holds: Vec::new(),
         axes: Default::default(),
+        rebound_mask: [false; 256],
         sensitivity: 0.045,
         aim_sensitivity: 0.60,
     };
@@ -280,22 +315,34 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
         } else if let Some(&(_, bit, lt, rt)) = COMBOS
             .iter()
             .find(|(name, _, _, _)| name.eq_ignore_ascii_case(out))
         {
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
             b.combos.extend(keys.into_iter().map(|k| (k, bit, lt, rt)));
         } else if let Some(&(_, bit)) = HOLDS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
             b.holds.extend(keys.into_iter().map(|k| (k, bit)));
         } else {
             let index = AXES
                 .iter()
                 .position(|s| s.eq_ignore_ascii_case(out))
                 .ok_or_else(err)?;
+            for &k in &keys {
+                mark_rebound(&mut b.rebound_mask, k);
+            }
             b.axes[index].extend(keys);
         }
     }
@@ -412,29 +459,10 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
 /// and keyboard is off or the file does not read. That path used only its own table, so
 /// the shipped `Y = F` (get in a vehicle) did nothing: F was the left stick's click there
 /// and the Y key the Y button (user report, v2026.11.30.01).
-pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
-    config().map(|b| b.buttons.clone())
-}
-
-pub(crate) fn bound_axes() -> Option<[Vec<u8>; 10]> {
-    config().map(|b| b.axes.clone())
-}
-
-pub(crate) fn bound_combos() -> Option<Vec<(u8, u32, bool, bool)>> {
-    config().map(|b| b.combos.clone())
-}
-
-pub(crate) fn bound_holds() -> Option<Vec<(u8, u32)>> {
-    config().map(|b| b.holds.clone())
-}
-
-pub(crate) fn native_sensitivity_scale() -> Option<f32> {
-    let b = config()?;
-    Some((b.sensitivity / 0.135).clamp(0.1, 12.0))
-}
-
-pub(crate) fn aim_sensitivity_scale() -> f32 {
-    config().map_or(1.0, |b| b.aim_sensitivity.clamp(0.15, 1.50))
+/// Zero-allocation shared snapshot of the active `bindings.ini` configuration for the
+/// 8 ms polling hot path (`gameinput::fallback_for_seat` and `gameinput::mouse_sensitivity`).
+pub(crate) fn snapshot() -> Option<Arc<Bindings>> {
+    config()
 }
 
 struct HoldPulses {
@@ -484,10 +512,7 @@ fn step_hold_pulses(
         .fold(0, |acc, &(bit, _)| acc | bit)
 }
 
-pub(crate) fn poll_hold_pulses(is_held: impl FnMut(u8) -> bool) -> u32 {
-    let Some(holds) = bound_holds() else {
-        return 0;
-    };
+pub(crate) fn poll_hold_pulses(holds: &[(u8, u32)], is_held: impl FnMut(u8) -> bool) -> u32 {
     if holds.is_empty() {
         return 0;
     }
@@ -501,7 +526,7 @@ pub(crate) fn poll_hold_pulses(is_held: impl FnMut(u8) -> bool) -> u32 {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    step_hold_pulses(&mut guard, now_ms, &holds, is_held)
+    step_hold_pulses(&mut guard, now_ms, holds, is_held)
 }
 
 pub(crate) fn enabled() -> bool {
@@ -681,7 +706,7 @@ pub(super) fn sample() -> Option<PadState> {
             }
         }
     }
-    buttons |= poll_hold_pulses(held);
+    buttons |= poll_hold_pulses(&b.holds, held);
     if victory_gpu::lmb_melee_hip() && held(1) && !held(2) {
         buttons |= X;
     }
@@ -819,6 +844,10 @@ DpadDown = wheeldown",
             ]
         );
         assert_eq!(b.holds, vec![(b'G', RIGHT_SHOULDER)]);
+        assert!(b.is_rebound(0xA4));
+        assert!(b.is_rebound(0xA5));
+        assert!(b.is_rebound(b'G'));
+        assert!(!b.is_rebound(b'Q'));
     }
 
     #[test]

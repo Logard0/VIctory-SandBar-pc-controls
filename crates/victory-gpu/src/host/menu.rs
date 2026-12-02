@@ -2320,6 +2320,41 @@ impl Menu {
         }
     }
 
+    /// Adjusts `Sensitivity` or `AimSensitivity` inside `KEY BINDINGS` and sets the status note.
+    fn adjust_bind_sensitivity(&mut self, which: &str, step: isize) {
+        let Some(b) = self.binds.as_mut() else { return };
+        let (title, val) = if which == binds::AIM_SENSITIVITY {
+            ("AIM SENSITIVITY", b.aim_sensitivity(step))
+        } else {
+            ("MOUSE SENSITIVITY", b.sensitivity(step))
+        };
+        self.note = match val {
+            Some(v) => format!("{title}: {v}"),
+            None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+        };
+    }
+
+    /// Executes Enter / click / append on a row inside `KEY BINDINGS`.
+    fn activate_bind_row(&mut self, row: usize, append: bool) {
+        if row == binds::ROWS.len() + 1 {
+            self.binds = None;
+            self.note.clear();
+            return;
+        }
+        let Some(b) = self.binds.as_mut() else { return };
+        if row == binds::ROWS.len() {
+            self.note = if b.reset_defaults() {
+                "BINDINGS RESET TO DEFAULTS".to_owned()
+            } else {
+                "COULD NOT SAVE BINDINGS.INI".to_owned()
+            };
+        } else if let Some((_, label)) = binds::ROWS.get(row) {
+            b.listen(append);
+            let prefix = if append { "ADD 2ND KEY" } else { "PRESS A KEY OR MOUSE BUTTON" };
+            self.note = format!("{prefix}: {label}").chars().take(COLUMNS as usize).collect();
+        }
+    }
+
     /// Handles a Left-Click at optional box hit `hit`.
     fn handle_left_click(&mut self, hit: Option<BoxHit>) {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
@@ -2341,31 +2376,14 @@ impl Menu {
             self.activate_pick(confirmed);
         } else if let Some(b) = self.binds.as_mut() {
             b.at = hit.row;
-            if hit.row == binds::ROWS.len() + 1 {
-                self.binds = None;
-                self.note.clear();
-            } else if hit.row == binds::ROWS.len() {
-                self.note = if b.reset_defaults() {
-                    "BINDINGS RESET TO DEFAULTS".to_owned()
-                } else {
-                    "COULD NOT SAVE BINDINGS.INI".to_owned()
-                };
-            } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::SENSITIVITY) {
+            if let Some(&(name, _)) = binds::ROWS.get(hit.row)
+                && matches!(name, binds::SENSITIVITY | binds::AIM_SENSITIVITY)
+            {
                 // Left of the value: down. On it or right of it: up.
                 let step = if hit.x < layout.value_x { -1 } else { 1 };
-                self.note = match b.sensitivity(step) {
-                    Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
-                };
-            } else if binds::ROWS.get(hit.row).is_some_and(|(name, _)| *name == binds::AIM_SENSITIVITY) {
-                let step = if hit.x < layout.value_x { -1 } else { 1 };
-                self.note = match b.aim_sensitivity(step) {
-                    Some(v) => format!("AIM SENSITIVITY: {v}"),
-                    None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
-                };
-            } else if let Some((_, label)) = binds::ROWS.get(hit.row) {
-                b.listen(false);
-                self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                self.adjust_bind_sensitivity(name, step);
+            } else {
+                self.activate_bind_row(hit.row, false);
             }
         } else if hit.row < ITEMS.len() {
             self.at = hit.row;
@@ -2519,46 +2537,21 @@ impl Menu {
             }
             if let Some(b) = self.binds.as_mut() {
                 let n = binds::ROWS.len() + 2;
-                let row_name = binds::ROWS.get(b.at).map(|(name, _)| *name);
-                let is_sens = row_name == Some(binds::SENSITIVITY);
-                let is_aim_sens = row_name == Some(binds::AIM_SENSITIVITY);
+                let at = b.at;
+                let row_name = binds::ROWS.get(at).map(|(name, _)| *name);
+                let is_sens = matches!(row_name, Some(binds::SENSITIVITY | binds::AIM_SENSITIVITY));
                 if b.waiting.is_none() {
                     match vk {
-                        VK_UP => b.at = (b.at + n - 1) % n,
-                        VK_DOWN => b.at = (b.at + 1) % n,
-                        VK_RETURN if b.at == binds::ROWS.len() + 1 => {
-                            self.binds = None;
-                            self.note.clear();
-                        }
-                        VK_RETURN if b.at == binds::ROWS.len() => {
-                            self.note = if b.reset_defaults() {
-                                "BINDINGS RESET TO DEFAULTS".to_owned()
-                            } else {
-                                "COULD NOT SAVE BINDINGS.INI".to_owned()
-                            };
-                        }
+                        VK_UP => b.at = (at + n - 1) % n,
+                        VK_DOWN => b.at = (at + 1) % n,
                         VK_LEFT | VK_RIGHT if is_sens => {
-                            self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
-                            };
+                            let step = if vk == VK_LEFT { -1 } else { 1 };
+                            if let Some(name) = row_name {
+                                self.adjust_bind_sensitivity(name, step);
+                            }
                         }
-                        VK_LEFT | VK_RIGHT if is_aim_sens => {
-                            self.note = match b.aim_sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("AIM SENSITIVITY: {v}"),
-                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
-                            };
-                        }
-                        VK_RIGHT if b.at < binds::ROWS.len() => {
-                            let label = binds::ROWS[b.at].1;
-                            b.listen(true);
-                            self.note = format!("ADD 2ND KEY: {label}").chars().take(COLUMNS as usize).collect();
-                        }
-                        VK_RETURN if !is_sens && !is_aim_sens => {
-                            let label = binds::ROWS[b.at].1;
-                            b.listen(false);
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
-                        }
+                        VK_RIGHT if at < binds::ROWS.len() => self.activate_bind_row(at, true),
+                        VK_RETURN if !is_sens => self.activate_bind_row(at, false),
                         _ => {}
                     }
                 }
