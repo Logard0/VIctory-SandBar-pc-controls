@@ -2254,6 +2254,12 @@ struct SnapshotPool {
 /// get three seconds to be reused between the roughly once-a-second sweeps.
 const SNAPSHOT_WARM_BYTES: usize = 64 << 20;
 const SNAPSHOT_IDLE_MS: u64 = 3_000;
+const SNAPSHOT_NORMAL_IDLE_MS: u64 = 30_000;
+
+fn idle_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_TRIM").is_none_or(|v| v != "0"))
+}
 
 impl SnapshotPool {
     fn take_fit(&mut self, n: usize) -> Option<Vec<u8>> {
@@ -2272,7 +2278,14 @@ impl SnapshotPool {
         if critical {
             return std::mem::take(&mut self.idle);
         }
-        if !pressured || self.idle.iter().map(|v| v.bytes.capacity()).sum::<usize>() <= SNAPSHOT_WARM_BYTES {
+        let idle_ms = if pressured {
+            SNAPSHOT_IDLE_MS
+        } else if idle_trim() {
+            SNAPSHOT_NORMAL_IDLE_MS
+        } else {
+            return Vec::new();
+        };
+        if self.idle.iter().map(|v| v.bytes.capacity()).sum::<usize>() <= SNAPSHOT_WARM_BYTES {
             return Vec::new();
         }
 
@@ -2286,7 +2299,7 @@ impl SnapshotPool {
                 warm_bytes = next;
                 false
             } else {
-                now.saturating_sub(v.returned_ms) >= SNAPSHOT_IDLE_MS
+                now.saturating_sub(v.returned_ms) >= idle_ms
             }
         }).collect()
     }
@@ -2412,6 +2425,15 @@ mod snapshot_pool_tests {
         assert!(pool.critical);
         assert!(pool.sweep(2_000, false, false).is_empty());
         assert!(!pool.critical);
+    }
+
+    #[test]
+    fn normal_pressure_expires_excess_idle_buffers_after_thirty_seconds() {
+        let mut pool = pool_with_sizes(&[174, 4]);
+        assert!(pool.sweep(SNAPSHOT_IDLE_MS, false, false).is_empty());
+        assert_eq!(pool.sweep(SNAPSHOT_NORMAL_IDLE_MS, false, false).len(), 1);
+        assert!(pool.take_fit(174 * MIB).is_none());
+        assert_eq!(pool.take_fit(MIB).unwrap().capacity(), 4 * MIB);
     }
 }
 
@@ -6401,40 +6423,32 @@ impl Shadow {
             self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
         }
         // Dispatches declare the same ranges thousands of times.
-        if pending.contains(&range) {
-            return;
-        }
+        let insert = match pending.binary_search(&range) {
+            Ok(_) => return,
+            Err(index) => index,
+        };
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
         if self.card.is_some() {
-            pending.push(range);
+            pending.insert(insert, range);
             self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-        }
-        pending.push(range);
+        let (from, to) = self.inside(address, len);
+        let parts = crate::write_ranges::uncovered(
+            from,
+            to,
+            pending.iter().map(|&(a, e)| self.inside(a, e - a)),
+        );
+        pending.insert(insert, range);
         self.has_pending.store(true, Ordering::Release);
+        if parts.is_empty() {
+            return;
+        }
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -6764,9 +6778,9 @@ impl Shadow {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-            pending.retain(|r| free.binary_search(r).is_err());
+            crate::write_ranges::retire(&mut pending, &free);
         } else {
-            pending.retain(|r| !ranges.contains(r));
+            crate::write_ranges::retire(&mut pending, ranges);
         }
         self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {

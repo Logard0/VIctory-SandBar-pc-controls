@@ -194,6 +194,7 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod write_ranges;
 mod fetchmem;
 mod memguard;
 mod compilemem;
