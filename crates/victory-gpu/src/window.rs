@@ -34,11 +34,20 @@
 #![cfg(windows)]
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{OnceLock, RwLock, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, SetLastError};
-use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualAlloc2, VirtualQuery};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Memory::{
+    MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQuery,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+
+/// The title's window: from 4 GiB (below is kept for its 32-bit requests) to
+/// 2^37, the reach of the shaders' by-address directory
+/// (`victory_shader::emit::MEMORY_PAGES`), as `victory-hle`'s `xmem` gives it.
+pub const TITLE: (usize, usize) = (1 << 32, (1 << 37) - 1);
 
 /// The system's allocation granularity, the least alignment of a reservation.
 const GRANULARITY: usize = 64 << 10;
@@ -129,6 +138,9 @@ pub fn regions(from: usize, highest: usize) -> impl Iterator<Item = (usize, usiz
 /// `ERROR_NOT_ENOUGH_MEMORY` as the thread's last error: the system's search
 /// is never asked.
 pub fn reserve(lowest: usize, highest: usize, size: usize, align: usize, kind: u32, protect: u32) -> *mut c_void {
+    // While the window is fenced ([`fence`]) its room is ours: wait for it,
+    // unless this thread is the one holding the fence.
+    let _open = (FENCED_BY.load(Relaxed) != current_thread()).then(|| FENCE.read().unwrap_or_else(|e| e.into_inner()));
     let step = align.max(GRANULARITY).next_power_of_two();
     let top_down = kind & MEM_TOP_DOWN != 0;
     // (Not a placement bit with an address: the system refuses it there.)
@@ -160,6 +172,86 @@ pub fn reserve(lowest: usize, highest: usize, size: usize, align: usize, kind: u
     // SAFETY: plain call.
     unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
     std::ptr::null_mut()
+}
+
+/// Held for writing while a [`Fence`] stands: [`reserve`] waits for it.
+static FENCE: RwLock<()> = RwLock::new(());
+/// The thread that holds [`FENCE`] (0: none).
+static FENCED_BY: AtomicU32 = AtomicU32::new(0);
+
+fn current_thread() -> u32 {
+    // SAFETY: plain call.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Every free run of the title's window reserved for the moment, so that a
+/// library that places its own reservations at fixed addresses or wherever
+/// the system finds room (`/HIGHENTROPYVA:NO`: from the bottom up, so in the
+/// window) puts them above it. Given back when dropped; meanwhile
+/// [`reserve`] on other threads waits.
+///
+/// Made for DLSS's start (`crate::streamline::device_made`): `slSetD3DDevice`
+/// starts NGX, NGX starts CUDA through NVAPI, and CUDA reserves 36 GB at
+/// 0xf00000000 and 16 GB at 0x1800000000, 52 of the window's 124 GB (a
+/// debugger on `VirtualAlloc2`, RTX 4070 Ti, driver of 2026-11, 2026-12-02).
+/// After the title's two 24 GB placeholders and its 6.1 GB heap, its 2.4 GB
+/// heap on Series X then found 507 MB at most (#6, #17, the stop at
+/// +0x5eb1fcc). `VICTORY_FENCE_DLSS_START=0`: not fenced.
+pub struct Fence {
+    pieces: Vec<usize>,
+    _held: RwLockWriteGuard<'static, ()>,
+}
+
+/// Fences [`TITLE`] (see [`Fence`]); `None` when switched off.
+pub fn fence_title() -> Option<Fence> {
+    if !crate::toggled!("VICTORY_FENCE_DLSS_START") {
+        return None;
+    }
+    let held = FENCE.write().unwrap_or_else(|e| e.into_inner());
+    FENCED_BY.store(current_thread(), Relaxed);
+    let (lowest, highest) = TITLE;
+    let free: Vec<(usize, usize)> = regions(lowest, highest)
+        .filter(|&(_, _, free)| free)
+        .filter_map(|(start, len, _)| {
+            // Whole allocation units only, and inside the window.
+            let at = start.max(lowest).checked_add(GRANULARITY - 1)? & !(GRANULARITY - 1);
+            let end = start.saturating_add(len).min(highest.saturating_add(1)) & !(GRANULARITY - 1);
+            (end > at).then_some((at, end - at))
+        })
+        .collect();
+    let mut pieces = Vec::with_capacity(free.len());
+    let mut bytes = 0usize;
+    for (at, len) in free {
+        // SAFETY: address space only, at a free run the walk just found;
+        // refused if it has been taken since.
+        let got = unsafe { VirtualAlloc(at as *const c_void, len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        if got == at {
+            pieces.push(at);
+            bytes += len;
+        }
+    }
+    tracing::info!(
+        pieces = pieces.len(),
+        mb = bytes >> 20,
+        "the title's window held while DLSS starts, so that CUDA reserves its 52 GB above it (VICTORY_FENCE_DLSS_START=0: not)"
+    );
+    Some(Fence { pieces, _held: held })
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        for &at in &self.pieces {
+            // SAFETY: our own reservation, nothing in it.
+            unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+        }
+        FENCED_BY.store(0, Relaxed);
+        let (lowest, highest) = TITLE;
+        let free: usize = regions(lowest, highest)
+            .filter(|r| r.2)
+            .map(|(start, len, _)| start.saturating_add(len).min(highest + 1).saturating_sub(start.max(lowest)))
+            .sum();
+        tracing::info!(free_mb = free >> 20, "the title's window given back after DLSS started");
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +346,25 @@ mod tests {
         assert!(b as usize >= at + 8 * M2 || (b as usize) + 8 * M2 <= at, "{b:p} overlaps {a:p}");
         release(b);
         release(a);
+    }
+
+    /// While fenced, nothing is free in the window and a reservation in it
+    /// from this thread (the fence's) is refused; once dropped the room is
+    /// back, as it was.
+    #[test]
+    fn a_fence_holds_the_whole_window_and_gives_it_back() {
+        let (lowest, highest) = WINDOW;
+        let free = || -> usize { regions(lowest, highest).filter(|r| r.2).map(|(s, l, _)| (s + l).min(highest + 1) - s.max(lowest)).sum() };
+        let before = free();
+        let fence = fence_title().expect("on by default");
+        // Less than an allocation unit may stay free at a run's ends.
+        assert!(free() < before / 1000, "{} of {before} bytes still free", free());
+        assert!(reserve(lowest, highest, M2, M2, MEM_RESERVE, PAGE_NOACCESS).is_null());
+        drop(fence);
+        assert!(free() + (64 << 20) >= before, "{} of {before} bytes back", free());
+        let p = reserve(lowest, highest, M2, M2, MEM_RESERVE, PAGE_NOACCESS);
+        assert!(!p.is_null());
+        release(p);
     }
 
     /// From the top: the reservation lies in the window, above one made from
