@@ -671,6 +671,101 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// A conservative superset of the bits integer `v` can have set (every
+    /// bit outside the returned mask is guaranteed 0 for all runtime inputs).
+    /// Also preserves guaranteed trailing zero bits through `Add`, `Sub`, and
+    /// `Mul` even across modular wrap-around.
+    pub(crate) fn maybe_set(&self, v: V, depth: u32) -> u64 {
+        let Some(bits) = self.int_bits(self.type_of(v)) else {
+            return u64::MAX;
+        };
+        let all = mask(bits);
+        if let Some((_, k)) = self.int_k(v) {
+            return k;
+        }
+        let V::Inst(i) = v else { return all };
+        let Some(depth) = depth.checked_sub(1) else {
+            return all;
+        };
+        let smear = |x: u64| {
+            if x == 0 {
+                0
+            } else {
+                u64::MAX >> x.leading_zeros()
+            }
+        };
+        let of = |x: V| self.maybe_set(x, depth);
+        let amount = |x: V| {
+            self.int_k(x)
+                .and_then(|k| u32::try_from(k.1).ok())
+                .filter(|&s| s < bits)
+        };
+        let r = match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => of(*a) & of(*b),
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => of(*a) | of(*b),
+            Op::Bin(Bin::Shl, a, b) => match amount(*b) {
+                Some(s) => of(*a) << s,
+                None => all,
+            },
+            Op::Bin(Bin::LShr, a, b) => match amount(*b) {
+                Some(s) => of(*a) >> s,
+                None => all,
+            },
+            Op::Bin(Bin::AShr, a, b) => match amount(*b) {
+                Some(s) if of(*a) >> (bits - 1) == 0 => of(*a) >> s,
+                _ => all,
+            },
+            Op::Bin(Bin::Add, a, b) => {
+                let (ma, mb) = (of(*a), of(*b));
+                let tz = (ma | mb).trailing_zeros();
+                let hi = match ma.checked_add(mb) {
+                    Some(sum) if sum <= all => smear(sum),
+                    _ => all,
+                };
+                if tz >= bits { 0 } else { hi & (all << tz) }
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                let tz = (of(*a) | of(*b)).trailing_zeros();
+                if tz >= bits { 0 } else { all << tz }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let (ma, mb) = (of(*a), of(*b));
+                let tz = ma.trailing_zeros().saturating_add(mb.trailing_zeros());
+                let hi = match ma.checked_mul(mb) {
+                    Some(prod) if prod <= all => smear(prod),
+                    _ => all,
+                };
+                if tz >= bits { 0 } else { hi & (all << tz) }
+            }
+            Op::Cast(Cast::ZExt | Cast::Trunc, x) => of(*x),
+            Op::Cast(Cast::SExt, x) => {
+                let from = self.int_bits(self.type_of(*x)).unwrap_or(bits);
+                let m = of(*x);
+                if from < 64 && m >> (from - 1) == 0 {
+                    m
+                } else {
+                    all
+                }
+            }
+            Op::Select(_, t, f) => of(*t) | of(*f),
+            Op::Cmp(..) => 1,
+            Op::Call(f, args)
+                if args.len() == 3
+                    && self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && matches!(self.int_k(args[0]), Some((_, 39 | 40))) =>
+            {
+                let (a, b) = (of(args[1]), of(args[2]));
+                if self.int_k(args[0]).is_some_and(|k| k.1 == 40) {
+                    (a | b) & smear(a.min(b))
+                } else {
+                    a | b
+                }
+            }
+            _ => all,
+        };
+        r & all
+    }
+
     /// The bits of a 32-bit float that is a constant, given as one or as a
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {
@@ -8094,5 +8189,27 @@ mod tests {
             ]
         );
         k.m.write();
+    }
+
+    #[test]
+    fn maybe_set_preserves_even_byte_alignment() {
+        let mut k = kit();
+        let (k0, k1, k2, k4, k6) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(2),
+            k.m.i32(4),
+            k.m.i32(6),
+        );
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let shl1 = k.m.bin(k.b, Bin::Shl, x, k1);
+        let even_add = k.m.bin(k.b, Bin::Add, shl1, k4);
+        let even_sub = k.m.bin(k.b, Bin::Sub, even_add, k2);
+        let even_mul = k.m.bin(k.b, Bin::Mul, x, k6);
+        let odd_add = k.m.bin(k.b, Bin::Add, shl1, k1);
+        assert_eq!(k.m.maybe_set(even_add, 6) & 1, 0);
+        assert_eq!(k.m.maybe_set(even_sub, 6) & 1, 0);
+        assert_eq!(k.m.maybe_set(even_mul, 6) & 1, 0);
+        assert_ne!(k.m.maybe_set(odd_add, 6) & 1, 0);
     }
 }
