@@ -450,13 +450,17 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // drives only what it binds there, not also the table's button (F was the left
     // stick's click in the table and the Y button, get in a vehicle, in the file).
     #[cfg(windows)]
-    let (bound, bound_axes) = if cfg!(test) {
-        (None, None)
+    let (bound, bound_axes, bound_combos) = if cfg!(test) {
+        (None, None, None)
     } else {
-        (mnk::bound_buttons(), mnk::bound_axes())
+        (mnk::bound_buttons(), mnk::bound_axes(), mnk::bound_combos())
     };
     #[cfg(not(windows))]
-    let (bound, bound_axes): (Option<Vec<(u8, u32)>>, Option<[Vec<u8>; 10]>) = (None, None);
+    let (bound, bound_axes, bound_combos): (
+        Option<Vec<(u8, u32)>>,
+        Option<[Vec<u8>; 10]>,
+        Option<Vec<(u8, u32, bool, bool)>>,
+    ) = (None, None, None);
     let key_or_mouse_held = |vk: u8| -> bool {
         if keys
             .iter()
@@ -490,6 +494,9 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
             || bound_axes
                 .as_ref()
                 .is_some_and(|axes| axes.iter().flatten().any(|&key| modifier_matches(key, vk)))
+            || bound_combos
+                .as_ref()
+                .is_some_and(|c| c.iter().any(|&(key, _, _, _)| modifier_matches(key, vk)))
     };
     let buttons = FALLBACK_BUTTONS
         .iter()
@@ -502,8 +509,23 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         // by their virtual key.
         if key_or_mouse_held(vk) { all | bit } else { all }
     });
-    let lt = axis(0, PadControl::LeftTrigger);
-    let rt = axis(1, PadControl::RightTrigger);
+    let mut combo_lt = 0.0_f32;
+    let mut combo_rt = 0.0_f32;
+    let buttons = bound_combos.iter().flatten().fold(buttons, |all, &(vk, bit, lt, rt)| {
+        if key_or_mouse_held(vk) {
+            if lt {
+                combo_lt = 1.0;
+            }
+            if rt {
+                combo_rt = 1.0;
+            }
+            all | bit
+        } else {
+            all
+        }
+    });
+    let lt = axis(0, PadControl::LeftTrigger).max(combo_lt);
+    let rt = axis(1, PadControl::RightTrigger).max(combo_rt);
     let move_left = axis(2, PadControl::LeftStickLeft);
     let move_right = axis(3, PadControl::LeftStickRight);
     let move_down = axis(4, PadControl::LeftStickDown);

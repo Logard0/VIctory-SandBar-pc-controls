@@ -86,6 +86,17 @@ const AXES: [&str; 10] = [
     "LookDown",
     "LookUp",
 ];
+/// Single-key shortcuts that assert multiple gamepad buttons and/or triggers at once:
+/// `(name, buttons_mask, left_trigger, right_trigger)`.
+const COMBOS: &[(&str, u32, bool, bool)] = &[
+    ("Focus", LEFT_STICK | RIGHT_STICK, false, false),
+    ("SwitchChar", RIGHT | RIGHT_SHOULDER, false, false),
+    ("AimZoom", RIGHT_STICK, true, false),
+    ("ScopeZoomIn", UP, true, false),
+    ("ScopeZoomOut", DOWN, true, false),
+    ("SwitchShoulder", LEFT, true, false),
+    ("FlipVehicle", LEFT_STICK | X, false, false),
+];
 
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
@@ -172,6 +183,7 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 
 struct Bindings {
     buttons: Vec<(u8, u32)>,
+    combos: Vec<(u8, u32, bool, bool)>,
     axes: [Vec<u8>; 10],
     sensitivity: f32,
 }
@@ -200,6 +212,7 @@ fn key(name: &str) -> Option<u8> {
         "SHIFT" => 16,
         "CTRL" => 17,
         "ALT" => 18,
+        "CAPSLOCK" => 0x14,
         "ESC" => 27,
         "SPACE" => 32,
         "LEFT" => 37,
@@ -213,6 +226,7 @@ fn key(name: &str) -> Option<u8> {
 fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
+        combos: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
     };
@@ -233,15 +247,24 @@ fn parse(file: &str) -> Result<Bindings, String> {
                 .ok_or_else(err)?;
             continue;
         }
-        let keys = input
-            .split(',')
-            .map(|k| key(k).ok_or_else(err))
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = if input.trim().is_empty() {
+            Vec::new()
+        } else {
+            input
+                .split(',')
+                .map(|k| key(k).ok_or_else(err))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         if let Some((_, bit)) = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
+        } else if let Some(&(_, bit, lt, rt)) = COMBOS
+            .iter()
+            .find(|(name, _, _, _)| name.eq_ignore_ascii_case(out))
+        {
+            b.combos.extend(keys.into_iter().map(|k| (k, bit, lt, rt)));
         } else {
             let index = AXES
                 .iter()
@@ -369,6 +392,10 @@ pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
 
 pub(crate) fn bound_axes() -> Option<[Vec<u8>; 10]> {
     config().map(|b| b.axes.clone())
+}
+
+pub(crate) fn bound_combos() -> Option<Vec<(u8, u32, bool, bool)>> {
+    config().map(|b| b.combos.clone())
 }
 
 pub(crate) fn native_sensitivity_scale() -> Option<f32> {
@@ -527,16 +554,28 @@ pub(super) fn sample() -> Option<PadState> {
             if is_mouse_button(vk) { down || latched(vk) } else { down }
         }
     };
-    let axes = b
+    let mut axes = b
         .axes
         .each_ref()
         .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let mut buttons = b
+        .buttons
+        .iter()
+        .filter(|(vk, _)| held(*vk))
+        .fold(0, |v, (_, bit)| v | bit);
+    for &(vk, bit, lt, rt) in &b.combos {
+        if held(vk) {
+            buttons |= bit;
+            if lt {
+                axes[0] = 1.0;
+            }
+            if rt {
+                axes[1] = 1.0;
+            }
+        }
+    }
     Some(PadState {
-        buttons: b
-            .buttons
-            .iter()
-            .filter(|(vk, _)| held(*vk))
-            .fold(0, |v, (_, bit)| v | bit),
+        buttons,
         left_trigger: axes[0],
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
@@ -651,5 +690,21 @@ DpadDown = wheeldown",
         let mut w = Wheel::default();
         w.scroll(120 * 100);
         assert_eq!(w.queue.len(), WHEEL_QUEUE_MAX);
+    }
+
+    #[test]
+    fn combo_bindings_and_empty_lines_parse() {
+        let b = parse(
+            "Focus = CapsLock\nSwitchChar = Alt\nAimZoom = Z\nScopeZoomIn =\n",
+        )
+        .unwrap();
+        assert_eq!(
+            b.combos,
+            vec![
+                (0x14, LEFT_STICK | RIGHT_STICK, false, false),
+                (18, RIGHT | RIGHT_SHOULDER, false, false),
+                (b'Z', RIGHT_STICK, true, false),
+            ]
+        );
     }
 }

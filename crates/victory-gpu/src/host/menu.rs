@@ -725,7 +725,7 @@ const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
 const BINDS_LOST: &str = "NOT CHANGED: THE GAME WINDOW WAS NOT IN FRONT";
 const ABOUT_BINDS: [&str; 3] = [
     "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
-    "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
+    "ESC CANCELS. DEL CLEARS. LEFT/RIGHT: SENSITIVITY.",
     "SAVED TO BINDINGS.INI AND USED AT ONCE.",
 ];
 
@@ -1721,8 +1721,20 @@ impl Menu {
             binds::Heard::Nothing => return,
         };
         let (name, label) = binds::ROWS[b.at];
-        let key = binds::name(vk);
-        self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
+        self.note = if vk == 0x2E {
+            if b.set(name, "") {
+                format!("{label}: NONE")
+            } else {
+                "COULD NOT SAVE BINDINGS.INI".to_owned()
+            }
+        } else {
+            let key = binds::name(vk);
+            if b.set(name, &key) {
+                format!("{label}: {}", key.to_ascii_uppercase())
+            } else {
+                "COULD NOT SAVE BINDINGS.INI".to_owned()
+            }
+        };
         self.note = self.note.chars().take(COLUMNS as usize).collect();
         self.changed = true;
     }
@@ -2617,7 +2629,7 @@ mod binds {
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
     /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 25] = [
+    pub(super) const ROWS: [(&str, &str); 32] = [
         ("MoveUp", "MOVE FORWARD"),
         ("MoveDown", "MOVE BACK"),
         ("MoveLeft", "MOVE LEFT"),
@@ -2642,6 +2654,13 @@ mod binds {
         ("DpadDown", "D-PAD DOWN"),
         ("DpadLeft", "D-PAD LEFT"),
         ("DpadRight", "D-PAD RIGHT"),
+        ("Focus", "FOCUS (LS + RS)"),
+        ("SwitchChar", "SWITCH CHAR (DPAD R + RB)"),
+        ("AimZoom", "AIM ZOOM (LT + RS)"),
+        ("ScopeZoomIn", "SCOPE ZOOM IN (LT + UP)"),
+        ("ScopeZoomOut", "SCOPE ZOOM OUT (LT + DOWN)"),
+        ("SwitchShoulder", "SWITCH SHOULDER (LT + LEFT)"),
+        ("FlipVehicle", "FLIP VEHICLE (LS + X)"),
         (SENSITIVITY, "MOUSE SENSITIVITY"),
     ];
 
@@ -2795,6 +2814,7 @@ mod binds {
             16 => "Shift".into(),
             17 => "Ctrl".into(),
             18 => "Alt".into(),
+            0x14 => "CapsLock".into(),
             32 => "Space".into(),
             37 => "Left".into(),
             38 => "Up".into(),
