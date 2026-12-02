@@ -92,6 +92,14 @@ fn allocate_in_window(len: usize, kind: u32) -> Result<usize, u32> {
     // translator they were gone with and without this change, so this is
     // not shown to be their cause.)
     const TOP: usize = (1usize << 37) - (64 << 10);
+    // Placed by our own walk of the window, never by the system's search of
+    // it, which can run without end in a full window holding the process's
+    // address-space lock (`crate::window`, SandBar #6).
+    if crate::window::own_search() {
+        let at = crate::window::reserve(1 << 32, TOP - 1, len, 0, kind, PAGE_READWRITE) as usize;
+        // SAFETY: plain call.
+        return if at == 0 { Err(unsafe { GetLastError() }) } else { Ok(at) };
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut _,
         HighestEndingAddress: (TOP - 1) as *mut _,
