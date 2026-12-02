@@ -438,9 +438,36 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // drives only what it binds there, not also the table's button (F was the left
     // stick's click in the table and the Y button, get in a vehicle, in the file).
     #[cfg(windows)]
-    let bound = mnk::bound_buttons();
+    let (bound, bound_axes) = if cfg!(test) {
+        (None, None)
+    } else {
+        (mnk::bound_buttons(), mnk::bound_axes())
+    };
     #[cfg(not(windows))]
-    let bound: Option<Vec<(u8, u32)>> = None;
+    let (bound, bound_axes): (Option<Vec<(u8, u32)>>, Option<[Vec<u8>; 10]>) = (None, None);
+    let key_or_mouse_held = |vk: u8| -> bool {
+        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) {
+            return true;
+        }
+        #[cfg(windows)]
+        if !cfg!(test) && matches!(vk, 1..=6) {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            // SAFETY: queries async mouse-button state for a bound mouse VK.
+            return unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+        }
+        false
+    };
+    let axis = |idx: usize, fallback_control: PadControl| -> f32 {
+        if let Some(axes) = &bound_axes {
+            if axes[idx].iter().copied().any(key_or_mouse_held) {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            on(fallback_control)
+        }
+    };
     let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key == vk));
     let buttons = FALLBACK_BUTTONS
         .iter()
@@ -451,29 +478,35 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
         // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
         // by their virtual key.
-        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) { all | bit } else { all }
+        if key_or_mouse_held(vk) { all | bit } else { all }
     });
+    let lt = axis(0, PadControl::LeftTrigger);
+    let rt = axis(1, PadControl::RightTrigger);
+    let move_left = axis(2, PadControl::LeftStickLeft);
+    let move_right = axis(3, PadControl::LeftStickRight);
+    let move_down = axis(4, PadControl::LeftStickDown);
+    let move_up = axis(5, PadControl::LeftStickUp);
+    let look_left = axis(6, PadControl::RightStickLeft);
+    let look_right = axis(7, PadControl::RightStickRight);
+    let look_down = axis(8, PadControl::RightStickDown);
+    let look_up = axis(9, PadControl::RightStickUp);
     let (left_trigger, right_trigger, left_y) = if driving {
         (
-            on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
-            on(PadControl::RightTrigger).max(on(PadControl::LeftStickUp)),
+            lt.max(move_down),
+            rt.max(move_up),
             on_key(0xA0) - on_key(0xA2),
         )
     } else {
-        (
-            on(PadControl::LeftTrigger),
-            on(PadControl::RightTrigger),
-            on(PadControl::LeftStickUp) - on(PadControl::LeftStickDown),
-        )
+        (lt, rt, move_up - move_down)
     };
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
+        left_x: move_right - move_left,
         left_y,
-        right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
-        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
+        right_x: look_right - look_left,
+        right_y: look_up - look_down,
     }
 }
 
@@ -1145,7 +1178,7 @@ fn stock_key_prompts_for(mode: Controls, mnk: bool, native_mouse: bool, bindings
 /// MOUSE AND KEYBOARD in F1 (`VICTORY_MNK=1`).
 #[cfg(windows)]
 fn mnk_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MNK").is_none_or(|v| v != "0"));
     *ON
 }
 #[cfg(not(windows))]
@@ -1899,7 +1932,7 @@ const HALF_F32_BITS: u32 = 0x3f00_0000;
 /// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`), as the
 /// rest of the keyboard and mouse input; `VICTORY_NATIVE_MOUSE=0` turns it off even then.
 static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_MNK").is_none_or(|v| v != "0")
         && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
 });
 static MENU_MOUSE_ON: LazyLock<bool> =
@@ -2598,7 +2631,16 @@ pub fn mouse_captured() -> bool {
 }
 
 pub fn mouse_sensitivity() -> f32 {
-    f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed))
+    let base = f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed));
+    #[cfg(windows)]
+    let scale = if cfg!(test) {
+        1.0
+    } else {
+        mnk::native_sensitivity_scale().unwrap_or(1.0)
+    };
+    #[cfg(not(windows))]
+    let scale = 1.0;
+    (base * scale).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
 }
 
 pub fn wheel_sensitivity() -> f32 {
@@ -2744,7 +2786,7 @@ fn clear_map_inputs() {
 }
 
 pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
-    let current = mouse_sensitivity();
+    let current = f32::from_bits(MOUSE_SENS_BITS.load(Ordering::Relaxed));
     let next = (current * factor).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
     MOUSE_SENS_BITS.store(next.to_bits(), Ordering::Relaxed);
     tracing::info!(sensitivity = format_args!("{next:.5}"), "native mouse sensitivity updated");

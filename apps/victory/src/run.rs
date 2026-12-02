@@ -849,20 +849,24 @@ fn keyboard_selected() -> bool {
 }
 
 fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
-    controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk == Some("1")
+    if controls.is_some_and(|c| c.eq_ignore_ascii_case("gamepad") || c.eq_ignore_ascii_case("dualsense")) {
+        return false;
+    }
+    controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk != Some("0")
 }
 
 #[cfg(test)]
 mod prompt_choice_tests {
     use super::keyboard_selected_by;
 
-    /// Keys only when keyboard is selected; a pad setting or nothing set gives the Xbox pictures.
+    /// Keys when keyboard or M&K (on by default) is active; a pad setting or VICTORY_MNK=0 gives Xbox pictures.
     #[test]
     fn keys_only_when_keyboard_is_selected() {
         assert!(keyboard_selected_by(Some("keyboard"), None));
         assert!(keyboard_selected_by(None, Some("1")));
-        assert!(keyboard_selected_by(Some("gamepad"), Some("1")));
-        assert!(!keyboard_selected_by(None, None));
+        assert!(keyboard_selected_by(None, None));
+        assert!(!keyboard_selected_by(None, Some("0")));
+        assert!(!keyboard_selected_by(Some("gamepad"), Some("1")));
         assert!(!keyboard_selected_by(Some("gamepad"), None));
         assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
     }
@@ -877,9 +881,12 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
         return;
     };
-    if !victory_hle::modules::gameinput::uses_stock_key_prompts() {
-        println!("prompts        gamepad pictures: controller mode or legacy keyboard profile");
+    if !victory_hle::modules::gameinput::key_prompts() {
+        println!("prompts        gamepad pictures: controller mode");
         return;
+    }
+    if let Some(keys) = victory_hle::modules::gameinput::prompt_keys() {
+        victory_game::prompts::use_bound_keys(keys);
     }
     // SAFETY: the original executable's hash matched this build. The mapped
     // image is bound and no title thread is running yet.

@@ -74,7 +74,18 @@ const BUTTONS: &[(&str, u32)] = &[
     ("DpadLeft", LEFT),
     ("DpadRight", RIGHT),
 ];
-const AXES: [&str; 6] = ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp"];
+const AXES: [&str; 10] = [
+    "LT",
+    "RT",
+    "MoveLeft",
+    "MoveRight",
+    "MoveDown",
+    "MoveUp",
+    "LookLeft",
+    "LookRight",
+    "LookDown",
+    "LookUp",
+];
 
 /// The mouse wheel as two pseudo virtual keys. Real keyboards have no VK 0x0E or 0x0F (both
 /// unassigned, above the mouse buttons 0x01-0x06), so they cannot collide with a key.
@@ -161,7 +172,7 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 
 struct Bindings {
     buttons: Vec<(u8, u32)>,
-    axes: [Vec<u8>; 6],
+    axes: [Vec<u8>; 10],
     sensitivity: f32,
 }
 
@@ -242,12 +253,33 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+const SHIPPED_BINDINGS: &str = include_str!("../../../../bindings.ini");
+
+fn default_bindings_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) || std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let dir = std::path::PathBuf::from(local).join("victory");
+    let file = dir.join("bindings.ini");
+    if !file.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&file, SHIPPED_BINDINGS);
+    }
+    Some(file)
+}
+
 fn load() -> Option<Bindings> {
-    let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
-    match std::fs::read_to_string(file)
-        .map_err(|e| e.to_string())
-        .and_then(|s| parse(&s))
-    {
+    let text = if let Some(file) = std::env::var_os("VICTORY_MNK_BINDINGS") {
+        std::fs::read_to_string(file).map_err(|e| e.to_string())
+    } else if let Some(file) = default_bindings_path() {
+        std::fs::read_to_string(file).or_else(|_| Ok(SHIPPED_BINDINGS.to_owned()))
+    } else if !cfg!(test) && std::env::var_os("VICTORY_MNK").is_none_or(|v| v != "0") {
+        Ok(SHIPPED_BINDINGS.to_owned())
+    } else {
+        return None;
+    };
+    match text.and_then(|s| parse(&s)) {
         Ok(b) => Some(b),
         Err(e) => {
             eprintln!("Mouse and keyboard disabled: {e}");
@@ -333,6 +365,15 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
 /// and the Y key the Y button (user report, v2026.11.30.01).
 pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
     config().map(|b| b.buttons.clone())
+}
+
+pub(crate) fn bound_axes() -> Option<[Vec<u8>; 10]> {
+    config().map(|b| b.axes.clone())
+}
+
+pub(crate) fn native_sensitivity_scale() -> Option<f32> {
+    let b = config()?;
+    Some((b.sensitivity / 0.135).clamp(0.1, 12.0))
 }
 
 pub(crate) fn enabled() -> bool {
@@ -500,8 +541,8 @@ pub(super) fn sample() -> Option<PadState> {
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
-        right_x: m.stick[0],
-        right_y: m.stick[1],
+        right_x: if m.stick[0] != 0.0 { m.stick[0] } else { axes[7] - axes[6] },
+        right_y: if m.stick[1] != 0.0 { m.stick[1] } else { axes[9] - axes[8] },
     })
 }
 

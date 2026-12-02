@@ -335,7 +335,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
-    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
     Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
@@ -2617,11 +2617,15 @@ mod binds {
 
     pub(super) const SENSITIVITY: &str = "Sensitivity";
     /// The name in the file, and on the line.
-    pub(super) const ROWS: [(&str, &str); 21] = [
+    pub(super) const ROWS: [(&str, &str); 25] = [
         ("MoveUp", "MOVE FORWARD"),
         ("MoveDown", "MOVE BACK"),
         ("MoveLeft", "MOVE LEFT"),
         ("MoveRight", "MOVE RIGHT"),
+        ("LookUp", "LOOK UP"),
+        ("LookDown", "LOOK DOWN"),
+        ("LookLeft", "LOOK LEFT"),
+        ("LookRight", "LOOK RIGHT"),
         ("RT", "RT (SHOOT, ACCELERATE)"),
         ("LT", "LT (AIM, BRAKE)"),
         ("A", "A (CONFIRM)"),
@@ -2650,9 +2654,12 @@ mod binds {
     }
 
     impl Binds {
-        /// The file the game was started with (VICTORY_MNK_BINDINGS), if any.
+        /// The file the game was started with (VICTORY_MNK_BINDINGS), or %LOCALAPPDATA%\victory\bindings.ini.
         pub(super) fn open() -> Option<Binds> {
-            Self::read(PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?))
+            let path = std::env::var_os("VICTORY_MNK_BINDINGS")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("victory").join("bindings.ini")))?;
+            Self::read(path)
         }
 
         /// The bindings in `file`, if it reads.
