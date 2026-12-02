@@ -574,6 +574,9 @@ pub(super) fn sample() -> Option<PadState> {
             }
         }
     }
+    if victory_gpu::lmb_melee_hip() && held(1) && !held(2) {
+        buttons |= X;
+    }
     Some(PadState {
         buttons,
         left_trigger: axes[0],

@@ -2867,6 +2867,21 @@ fn overlay_mouse_mapping(
     }
 }
 
+fn overlay_mouse_mapping_with_melee(
+    seat: VehicleSeat,
+    wheel_active: bool,
+    lmb: bool,
+    rmb: bool,
+    mmb: bool,
+    lmb_melee_hip: bool,
+) -> (u32, f32, f32) {
+    let (mut buttons, lt, rt) = overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+    if lmb_melee_hip && seat == VehicleSeat::None && !wheel_active && lmb && !rmb {
+        buttons |= X;
+    }
+    (buttons, lt, rt)
+}
+
 fn ui_phase_ready(start_us: u64, ctx: WheelStepCtx) -> bool {
     let elapsed_us = ctx.now_us.saturating_sub(start_us);
     if elapsed_us >= UI_PHASE_FALLBACK_US {
@@ -3930,7 +3945,14 @@ mod host {
                     let rmb = phys_rmb && !super::SWALLOW_RMB.load(Ordering::Relaxed);
                     let mmb = phys_mmb && !super::SWALLOW_MMB.load(Ordering::Relaxed);
                     let (buttons, left_trigger, right_trigger) =
-                        super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                        super::overlay_mouse_mapping_with_melee(
+                            seat,
+                            wheel_active,
+                            lmb,
+                            rmb,
+                            mmb,
+                            victory_gpu::lmb_melee_hip(),
+                        );
 
                     let wheel = {
                         let mut ws = super::lock(&super::WHEEL_STATE);
@@ -5480,6 +5502,30 @@ mod tests {
         assert!(modifier_matches(0x12, 0xA5));
         assert!(modifier_matches(b'F', b'F'));
         assert!(!modifier_matches(b'F', b'G'));
+    }
+
+    #[test]
+    fn lmb_melee_hip_adds_x_only_on_foot_without_rmb() {
+        assert_eq!(
+            overlay_mouse_mapping_with_melee(VehicleSeat::None, false, true, false, false, true),
+            (X, 0.0, 1.0)
+        );
+        assert_eq!(
+            overlay_mouse_mapping_with_melee(VehicleSeat::None, false, true, true, false, true),
+            (0, 1.0, 1.0)
+        );
+        assert_eq!(
+            overlay_mouse_mapping_with_melee(VehicleSeat::None, true, true, false, false, true),
+            (0, 0.0, 1.0)
+        );
+        assert_eq!(
+            overlay_mouse_mapping_with_melee(VehicleSeat::Driver, false, true, false, false, true),
+            (RIGHT_SHOULDER, 0.0, 0.0)
+        );
+        assert_eq!(
+            overlay_mouse_mapping_with_melee(VehicleSeat::None, false, true, false, false, false),
+            (0, 0.0, 1.0)
+        );
     }
 
     #[test]

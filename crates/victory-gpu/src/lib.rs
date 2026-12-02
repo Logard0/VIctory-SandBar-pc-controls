@@ -116,6 +116,26 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// `VICTORY_LMB_MELEE` live flag (0 = uninitialized, 1 = off, 2 = on).
+static LMB_MELEE_HIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether on-foot hip-fire LMB also asserts `X` (melee) alongside `RT`.
+pub fn lmb_melee_hip() -> bool {
+    match LMB_MELEE_HIP.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_LMB_MELEE").is_none_or(|v| v != "0");
+            LMB_MELEE_HIP.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Updates [`lmb_melee_hip`] live from the F1 settings menu.
+pub fn set_lmb_melee_hip(on: bool) {
+    LMB_MELEE_HIP.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
 /// Accumulated `WM_MOUSEWHEEL` delta (`WHEEL_DELTA = 120` per notch) while [`SETTINGS_MENU_OPEN`]
 /// is true (pushed by the window procedure, drained by `host/menu.rs`).
 pub static SETTINGS_MENU_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

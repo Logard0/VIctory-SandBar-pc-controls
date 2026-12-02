@@ -175,8 +175,8 @@ fn page_of(var: &str) -> &'static str {
         FRAMEGEN | "VICTORY_MENU_FG_TYPE" | "VICTORY_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "VICTORY_ADVISOR" | "VICTORY_FPS_LINE" | "VICTORY_FULLSCREEN" => "display",
         v if v == "VICTORY_PANEL" || v.starts_with("VICTORY_PANEL_") => "stats",
-        "VICTORY_CONTROLS" | "VICTORY_MOUSE_CAPTURE" | "VICTORY_MNK" | BINDS | "VICTORY_VEHICLE_AUTO_CENTER"
-        | "VICTORY_IME_ENGLISH" => "controls",
+        "VICTORY_CONTROLS" | "VICTORY_MOUSE_CAPTURE" | "VICTORY_MNK" | BINDS | "VICTORY_LMB_MELEE"
+        | "VICTORY_VEHICLE_AUTO_CENTER" | "VICTORY_IME_ENGLISH" => "controls",
         _ => "advanced",
     }
 }
@@ -337,6 +337,7 @@ const ITEMS: &[Item] = &[
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
+    Item { var: "VICTORY_LMB_MELEE", label: "LMB MELEE (HIP)", values: ON_UNSET, live: true },
     Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
@@ -520,6 +521,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
             "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
             "KEYBOARD ON.",
+        ],
+        "VICTORY_LMB_MELEE" => [
+            "ON: ON FOOT WITHOUT RMB, LMB PRESSES RT + X (PUNCH).",
+            "HOLDING RMB (AIM) OR DRIVING KEEPS NORMAL LMB.",
+            "OFF: LMB SENDS RT ONLY.",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
             "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
@@ -1875,6 +1881,7 @@ impl Menu {
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
             "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_LMB_MELEE" => crate::set_lmb_melee_hip(value != "0"),
             _ => {}
         }
     }
